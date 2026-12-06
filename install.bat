@@ -1,6 +1,10 @@
 @echo off
 cd /d "%~dp0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0support.ps1" -Mode Install %*
+net session >nul 2>&1
+if errorlevel 1 (
+  powershell.exe -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0support.ps1"
 echo.
-echo If access was denied, right-click install.bat and Run as administrator.
 pause

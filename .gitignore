@@ -1,0 +1,6 @@
+build/
+dist/
+cmake/local-secrets.cmake
+.env
+*.key
+*.pem

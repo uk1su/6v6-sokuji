@@ -1,0 +1,52 @@
+﻿name: Build macOS Plugin
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "**" ]
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-14 # Apple Silicon M1/M2/M3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew update
+          brew install cmake qt@6 obs-studio || true
+
+      - name: Configure CMake
+        run: |
+          mkdir build
+          cd build
+          cmake .. \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix obs-studio)"
+
+      - name: Build Plugin & Test Tool
+        run: |
+          cd build
+          cmake --build . --config Release -j$(sysctl -n hw.ncpu)
+          ctest --output-on-failure
+
+      - name: Package macOS Distribution
+        run: |
+          mkdir -p dist/mk-rank-sender-mac
+          cp -R build/mk-rank-sender.plugin dist/mk-rank-sender-mac/
+          mkdir -p dist/mk-rank-sender-mac/mk-rank-sender.plugin/Contents/Resources/data
+          cp data/templates.mkr dist/mk-rank-sender-mac/mk-rank-sender.plugin/Contents/Resources/data/
+          cp install_mac.sh dist/mk-rank-sender-mac/install.sh
+          cp README_mac.txt dist/mk-rank-sender-mac/README.txt
+          chmod +x dist/mk-rank-sender-mac/install.sh
+          cd dist
+          zip -r mk-rank-sender-macos.zip mk-rank-sender-mac/
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mk-rank-sender-macos
+          path: dist/mk-rank-sender-macos.zip
