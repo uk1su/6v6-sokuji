@@ -37,7 +37,7 @@ if (Test-Path $pkgRoot) { Remove-Item -LiteralPath $pkgRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$dist\bin\64bit", "$dist\data" | Out-Null
 Copy-Item -LiteralPath "$build\Release\mk-rank-sender.dll" -Destination "$dist\bin\64bit\mk-rank-sender.dll" -Force
 Copy-Item -LiteralPath "$PSScriptRoot\data\templates.mkr" -Destination "$dist\data\templates.mkr" -Force
-foreach ($extra in @('install.bat', 'support.ps1', 'INSTALL.txt', 'README.txt')) {
+foreach ($extra in @('install.bat', 'update.bat', 'support.ps1', 'INSTALL.txt', 'README.txt')) {
     if (Test-Path "$PSScriptRoot\$extra") {
         Copy-Item -LiteralPath "$PSScriptRoot\$extra" -Destination "$pkgRoot\$extra" -Force
     }
