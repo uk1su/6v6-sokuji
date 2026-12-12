@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
-project(mk_rank_sender VERSION 1.3.0 LANGUAGES CXX)
+project(mk_rank_sender VERSION 1.3.1 LANGUAGES CXX)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/local-secrets.cmake" OPTIONAL)
 if(NOT ITF_DEFAULT_INGEST_KEY AND DEFINED ENV{ITF_DEFAULT_INGEST_KEY})
   set(ITF_DEFAULT_INGEST_KEY "$ENV{ITF_DEFAULT_INGEST_KEY}")

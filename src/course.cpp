@@ -198,29 +198,42 @@ bool CourseRecognizer::is_japanese_ocr_available() {
 }
 
 bool CourseRecognizer::is_course_screen(const Image& source) const {
-    const Image* im = &source;
-    Image resized_buf;
-    if (source.w != 1920 || source.h != 1080) {
-        resized_buf = resize(source, 1920, 1080);
-        im = &resized_buf;
-    }
+    if (source.w <= 0 || source.h <= 0 || source.pixels.empty()) return false;
+
+    auto sample_avg_rgb = [&](int x1920, int y1080) -> std::array<int, 3> {
+        const int cx = std::clamp(int(std::lround(x1920 * double(source.w) / 1920.0)), 0, source.w - 1);
+        const int cy = std::clamp(int(std::lround(y1080 * double(source.h) / 1080.0)), 0, source.h - 1);
+        int b_sum = 0, g_sum = 0, r_sum = 0, count = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int sy = std::clamp(cy + dy, 0, source.h - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int sx = std::clamp(cx + dx, 0, source.w - 1);
+                const uint8_t* p = source.at(sx, sy);
+                b_sum += p[0];
+                g_sum += p[1];
+                r_sum += p[2];
+                ++count;
+            }
+        }
+        return {r_sum / count, g_sum / count, b_sum / count};
+    };
 
     // Top/bottom outer background must be dark (y=900 and y=1060)
     for (int x : {600, 960, 1300}) {
-        auto pt = im->at(x, 900);
-        if (pt[0] > 35 || pt[1] > 35 || pt[2] > 35) return false;
-        auto pb = im->at(x, 1060);
-        if (pb[0] > 35 || pb[1] > 35 || pb[2] > 35) return false;
+        const auto pt = sample_avg_rgb(x, 900);
+        if (pt[0] > 55 || pt[1] > 55 || pt[2] > 55) return false;
+        const auto pb = sample_avg_rgb(x, 1060);
+        if (pb[0] > 55 || pb[1] > 55 || pb[2] > 55) return false;
     }
 
-    // The strip top margin (y=950) and bottom margin (y=1030) must be uniform gray
+    // The strip top margin (y=956) and bottom margin (y=1024) must be uniform gray
     int gray_count = 0;
-    for (int y : {950, 1030}) {
+    for (int y : {956, 1024}) {
         for (int x : {600, 750, 900, 1050, 1200}) {
-            auto p = im->at(x, y);
-            int minv = std::min({p[0], p[1], p[2]});
-            int maxv = std::max({p[0], p[1], p[2]});
-            if (minv >= 135 && maxv <= 205 && (maxv - minv) <= 15) {
+            const auto p = sample_avg_rgb(x, y);
+            const int minv = std::min({p[0], p[1], p[2]});
+            const int maxv = std::max({p[0], p[1], p[2]});
+            if (minv >= 120 && maxv <= 220 && (maxv - minv) <= 28) {
                 gray_count++;
             }
         }
@@ -370,24 +383,99 @@ std::optional<std::string> CourseRecognizer::recognize(const Image& source) {
         im = &resized_buf;
     }
 
-    // Crop the course title area (x: 450 to 1450, y: 945 to 1035)
-    auto title_area = crop(*im, 450, 945, 1000, 90);
-    std::string raw_text;
-
+    auto run_ocr = [&](const Image& img) -> std::string {
+        std::string raw_text;
 #ifdef _WIN32
-    try {
-        DataWriter writer;
-        writer.WriteBytes(array_view<const uint8_t>(title_area.pixels.data(), title_area.pixels.data() + title_area.pixels.size()));
-        IBuffer buffer = writer.DetachBuffer();
-        auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(buffer, BitmapPixelFormat::Bgra8, title_area.w, title_area.h, BitmapAlphaMode::Premultiplied);
-        auto ocrResult = impl_->engine.RecognizeAsync(bitmap).get();
-        raw_text = to_string(ocrResult.Text());
-    } catch (...) {}
+        try {
+            DataWriter writer;
+            writer.WriteBytes(array_view<const uint8_t>(img.pixels.data(), img.pixels.data() + img.pixels.size()));
+            IBuffer buffer = writer.DetachBuffer();
+            auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(buffer, BitmapPixelFormat::Bgra8, img.w, img.h, BitmapAlphaMode::Premultiplied);
+            auto ocrResult = impl_->engine.RecognizeAsync(bitmap).get();
+            raw_text = to_string(ocrResult.Text());
+        } catch (...) {}
 #elif defined(__APPLE__)
-    raw_text = perform_mac_ocr(title_area);
+        raw_text = perform_mac_ocr(img);
 #endif
+        return raw_text;
+    };
 
-    return course_from_ocr(raw_text);
+    // Pass 1: fast OCR on standard banner area
+    auto title_area = crop(*im, 450, 945, 1000, 90);
+    if (auto matched = course_from_ocr(run_ocr(title_area)))
+        return matched;
+
+    // Pass 2: 2x upscaled strip with adaptive background luminance estimation & contrast stretch
+    auto up_strip = resize(crop(*im, 470, 950, 930, 80), 1860, 160);
+    const int strip_w = up_strip.w;
+    const int strip_h = up_strip.h;
+    int bg_sum = 0, bg_count = 0;
+    for (int y = 0; y < strip_h; ++y) {
+        if (y >= 10 && y < strip_h - 10) continue;
+        for (int x = 0; x < strip_w; ++x) {
+            const uint8_t* p = up_strip.at(x, y);
+            const int minv = std::min({p[0], p[1], p[2]});
+            const int maxv = std::max({p[0], p[1], p[2]});
+            const int luma = (int(p[0]) + int(p[1]) + int(p[2])) / 3;
+            if (maxv - minv <= 35 && luma >= 115 && luma <= 230) {
+                bg_sum += luma;
+                ++bg_count;
+            }
+        }
+    }
+    const int bg_luma = bg_count > 0 ? (bg_sum / bg_count) : 175;
+
+    auto build_stretched = [&](const std::vector<int>* sharpened_luma, int low_off, int high_off) {
+        Image out(strip_w, strip_h);
+        const int low_bound = std::max(0, bg_luma - low_off);
+        const int denom = std::max(16, (bg_luma - high_off) - low_bound);
+        for (int y = 0; y < strip_h; ++y) {
+            for (int x = 0; x < strip_w; ++x) {
+                const uint8_t* sp = up_strip.at(x, y);
+                const int minv = std::min({sp[0], sp[1], sp[2]});
+                const int maxv = std::max({sp[0], sp[1], sp[2]});
+                int v = 255;
+                if (maxv - minv <= 55) {
+                    const int luma = sharpened_luma
+                        ? (*sharpened_luma)[size_t(y * strip_w + x)]
+                        : (int(sp[0]) + int(sp[1]) + int(sp[2])) / 3;
+                    v = std::clamp((luma - low_bound) * 255 / denom, 0, 255);
+                }
+                uint8_t* dp = out.at(x, y);
+                dp[0] = dp[1] = dp[2] = static_cast<uint8_t>(v);
+                dp[3] = 255;
+            }
+        }
+        return out;
+    };
+
+    if (auto matched = course_from_ocr(run_ocr(build_stretched(nullptr, 105, 30))))
+        return matched;
+
+    // Pass 3: 3x3 unsharp mask + contrast stretch for blurry 720p / compressed streams
+    std::vector<int> raw_luma(size_t(strip_w * strip_h));
+    for (int y = 0; y < strip_h; ++y) {
+        for (int x = 0; x < strip_w; ++x) {
+            const uint8_t* p = up_strip.at(x, y);
+            raw_luma[size_t(y * strip_w + x)] = (int(p[0]) + int(p[1]) + int(p[2])) / 3;
+        }
+    }
+    std::vector<int> sharp_luma(size_t(strip_w * strip_h));
+    for (int y = 0; y < strip_h; ++y) {
+        for (int x = 0; x < strip_w; ++x) {
+            int blur_sum = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int sy = std::clamp(y + dy, 0, strip_h - 1);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int sx = std::clamp(x + dx, 0, strip_w - 1);
+                    blur_sum += raw_luma[size_t(sy * strip_w + sx)];
+                }
+            }
+            const int center = raw_luma[size_t(y * strip_w + x)];
+            sharp_luma[size_t(y * strip_w + x)] = std::clamp(center * 2 - blur_sum / 9, 0, 255);
+        }
+    }
+    return course_from_ocr(run_ocr(build_stretched(&sharp_luma, 95, 22)));
 }
 
 

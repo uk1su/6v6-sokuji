@@ -4,7 +4,7 @@
 
 namespace mk {
 constexpr wchar_t credential_name[]=L"MKRankSender/DiscordWebhook";
-constexpr char default_itf_endpoint[] = "https://140-245-94-102.sslip.io/api/v1/sokuji/ingest";
+constexpr char default_itf_endpoint[] = "https://129-203-155-108.sslip.io/api/v1/sokuji/ingest";
 constexpr char default_itf_channel[] = "778262385021550652";
 #ifndef ITF_DEFAULT_INGEST_KEY
 #define ITF_DEFAULT_INGEST_KEY ""

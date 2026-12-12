@@ -83,6 +83,11 @@ class RankDock:public QWidget {
  QString last_image;
  QString last_copied_rank;
  QString last_copied_course;
+ QString saved_source_uuid;
+ bool has_last_snapshot = false;
+ bool last_exists = false, last_running = false, last_busy = false;
+ std::string last_status, last_ranks, last_course;
+ unsigned last_sent = 0;
  obs_source_t* current_filter()const{return current?obs_weak_source_get_source(current):nullptr;}
  void release_current(){if(current){obs_weak_source_release(current);current=nullptr;}}
  void stop_current(){auto f=current_filter();if(f){mk::stop(f);obs_source_release(f);}}
@@ -104,8 +109,10 @@ class RankDock:public QWidget {
   return filter;
  }
  void refresh_sources(){
-  QString keep=sources->currentData().toString();
+  const QSignalBlocker block_signals(sources);
+  QString keep = !saved_source_uuid.isEmpty() ? saved_source_uuid : sources->currentData().toString();
   if(keep.isEmpty()){char* path=obs_module_config_path("dock.json");if(path){auto settings=obs_data_create_from_json_file(path);if(settings){keep=QString::fromUtf8(obs_data_get_string(settings,"source_uuid"));obs_data_release(settings);}bfree(path);}}
+  if(!keep.isEmpty()) saved_source_uuid = keep;
   sources->clear();sources->addItem("映像ソースを選択",QString());
   obs_enum_sources([](void* ptr,obs_source_t* s){
    auto combo=static_cast<QComboBox*>(ptr);
@@ -117,8 +124,6 @@ class RankDock:public QWidget {
  void refresh(){
   auto f=current_filter();auto s=mk::snapshot(f);obs_source_release(f);
   if(s.exists){
-   state->setText(QString::fromUtf8(s.status));rank->setText(s.ranks.empty()?"—":QString::fromUtf8(s.ranks));count->setText(QString("送信数：%1").arg(s.sent));
-   course->setText(QString("コース：%1").arg(s.course.empty() ? "—" : QString::fromUtf8(s.course)));
    if(!s.ranks.empty()&&s.ranks!=last_copied_rank.toStdString()&&s.ranks!="6人見つかりません"){
     last_copied_rank=QString::fromUtf8(s.ranks);
     QApplication::clipboard()->setText(last_copied_rank);
@@ -127,15 +132,41 @@ class RankDock:public QWidget {
     last_copied_course=QString::fromUtf8(s.course);
     QApplication::clipboard()->setText(last_copied_course);
    }
-   begin->setEnabled(!s.running&&!s.busy);end->setEnabled(s.running||s.busy);shoot->setEnabled(!s.busy);
-   sources->setEnabled(!s.running&&!s.busy);
+  }
+  if(!isVisible()) return;
+  if(s.exists){
+   if(!has_last_snapshot || !last_exists || s.status != last_status){
+    state->setText(QString::fromUtf8(s.status));
+    last_status = s.status;
+   }
+   if(!has_last_snapshot || !last_exists || s.ranks != last_ranks){
+    rank->setText(s.ranks.empty()?"—":QString::fromUtf8(s.ranks));
+    last_ranks = s.ranks;
+   }
+   if(!has_last_snapshot || !last_exists || s.sent != last_sent){
+    count->setText(QString("送信数：%1").arg(s.sent));
+    last_sent = s.sent;
+   }
+   if(!has_last_snapshot || !last_exists || s.course != last_course){
+    course->setText(QString("コース：%1").arg(s.course.empty() ? "—" : QString::fromUtf8(s.course)));
+    last_course = s.course;
+   }
+   if(!has_last_snapshot || !last_exists || s.running != last_running || s.busy != last_busy){
+    begin->setEnabled(!s.running&&!s.busy);end->setEnabled(s.running||s.busy);shoot->setEnabled(!s.busy);
+    sources->setEnabled(!s.running&&!s.busy);
+    last_running = s.running; last_busy = s.busy;
+   }
    QString path=QString::fromUtf8(s.image);
    if(!path.isEmpty()&&path!=last_image){last_image=path;QPixmap pix(path);preview->setPixmap(pix.scaled(320,180,Qt::KeepAspectRatio,Qt::SmoothTransformation));open->setEnabled(true);}
-  }else{begin->setEnabled(true);end->setEnabled(false);shoot->setEnabled(true);sources->setEnabled(true);}
+  }else if(!has_last_snapshot || last_exists){
+   begin->setEnabled(true);end->setEnabled(false);shoot->setEnabled(true);sources->setEnabled(true);
+  }
+  has_last_snapshot = true;
+  last_exists = s.exists;
  }
 public:
  explicit RankDock(QWidget* parent=nullptr):QWidget(parent){
-  setObjectName("mkRankDock");setWindowTitle("即時集計 (v1.3.0)");setMinimumWidth(280);
+  setObjectName("mkRankDock");setWindowTitle("即時集計 (v1.3.1)");setMinimumWidth(280);
   auto layout=new QVBoxLayout(this);layout->setContentsMargins(12,12,12,12);layout->setSpacing(10);
    auto hint=new QLabel("ITF. のコース・順位をITF.botへ自動送信",this);hint->setWordWrap(true);layout->addWidget(hint);
   auto source_row=new QHBoxLayout;sources=new QComboBox(this);sources->setObjectName("sourceSelect");sources->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);sources->setMinimumContentsLength(15);source_row->addWidget(sources,1);
@@ -163,6 +194,10 @@ public:
    }catch(...){credential->setText("ITF.bot 連携中");}
   };
   update_cred();
+  connect(sources, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){
+   saved_source_uuid = sources->currentData().toString();
+   try{store_selection();}catch(...){}
+  });
   connect(reload,&QPushButton::clicked,this,[this]{refresh_sources();});
   connect(begin,&QPushButton::clicked,this,[this]{auto f=prepare();if(f){mk::start(f);obs_source_release(f);refresh();}});
   connect(end,&QPushButton::clicked,this,[this]{stop_current();refresh();});

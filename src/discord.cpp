@@ -9,6 +9,7 @@
 #include <fstream>
 #include <vector>
 #include <filesystem>
+#include <mutex>
 
 namespace mk {
 
@@ -105,6 +106,11 @@ std::string load_webhook_utf8() {
  auto w=load_webhook();
  int n=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);
  std::string s(n,0);WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr);
+ constexpr const char* kLegacyProxy = "itf:https://140-245-94-102.sslip.io/";
+ constexpr const char* kDirectArm   = "itf:https://129-203-155-108.sslip.io/";
+ if (s.rfind(kLegacyProxy, 0) == 0) {
+  s.replace(0, std::char_traits<char>::length(kLegacyProxy), kDirectArm);
+ }
  std::string ep, ch, k;
  if (parse_itf_destination(s, ep, ch, k)) {
   return s;
@@ -153,10 +159,31 @@ static std::vector<uint8_t> read_file_bytes(const std::string& path_u8) {
  if (path_u8.empty()) return {};
  try {
   std::filesystem::path p = std::filesystem::u8path(path_u8);
-  std::ifstream f(p, std::ios::binary);
+  std::ifstream f(p, std::ios::binary | std::ios::ate);
   if (!f) return {};
-  return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  const auto sz = f.tellg();
+  if (sz <= 0) return {};
+  std::vector<uint8_t> buf(static_cast<size_t>(sz));
+  f.seekg(0, std::ios::beg);
+  if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return {};
+  return buf;
  } catch (...) { return {}; }
+}
+
+static HINTERNET get_shared_winhttp_session() {
+ static std::mutex session_mutex;
+ static Handle shared_session;
+ std::lock_guard<std::mutex> lock(session_mutex);
+ if (!shared_session) {
+  shared_session.reset(WinHttpOpen(L"MKRankSender/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+  if (shared_session) {
+   WinHttpSetTimeouts(shared_session.get(), 3000, 3000, 5000, 8000);
+   DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+   WinHttpSetOption(shared_session.get(), WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+  }
+ }
+ return shared_session.get();
 }
 
 Delivery post_ranks(const std::string& ranks, const std::string& image_path) {
@@ -198,14 +225,8 @@ Delivery post_ranks(const std::string& ranks, const std::string& image_path) {
    headers += L"Authorization: " + wtk + L"\r\n";
   }
 
-  Handle session(WinHttpOpen(L"MKRankSender/0.1",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
+  HINTERNET session = get_shared_winhttp_session();
   if(!session)return {false,0,"WinHTTP initialization failed"};
-  WinHttpSetTimeouts(session.get(),5000,5000,5000,10000);
-  Handle conn(WinHttpConnect(session.get(),host.c_str(),port,0));
-  if(!conn)return {false,0,"Connection initialization failed"};
-  Handle req(WinHttpOpenRequest(conn.get(),L"POST",path.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE));
-  if(!req)return {false,0,"Request initialization failed"};
-  DWORD redirects=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;WinHttpSetOption(req.get(),WINHTTP_OPTION_REDIRECT_POLICY,&redirects,sizeof(redirects));
 
   std::string body;
   if(is_direct) {
@@ -222,15 +243,48 @@ Delivery post_ranks(const std::string& ranks, const std::string& image_path) {
   } else {
    body = "{\"content\":\"" + escape_json(ranks) + "\",\"allowed_mentions\":{\"parse\":[]}}";
   }
-  if(!WinHttpSendRequest(req.get(),headers.c_str(),DWORD(-1),body.data(),DWORD(body.size()),DWORD(body.size()),0)||!WinHttpReceiveResponse(req.get(),nullptr))
-   return {false,0,"Delivery unconfirmed (network error); check Discord before retrying"};
-  DWORD status=0,n=sizeof(status);if(!WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,&n,WINHTTP_NO_HEADER_INDEX))
-   return {false,0,"Could not confirm response status"};
-   if(status==200||status==201||status==204)return {true,status,is_direct?"ITF.bot accepted the update":"Discord accepted the message"};
-   if(status==401)return {false,status,is_direct?"ITF.bot 401 Unauthorized (即時送信用キーが無効です)":"Discord 401 Unauthorized (トークンが無効です)"};
-  if(status==403)return {false,status,"Discord 403 Forbidden (チャンネルへの投稿権限がありません)"};
-  if(status==404)return {false,status,"Discord 404 Not Found (チャンネルIDが見つかりません)"};
-  return {false,status,"Discord HTTP "+std::to_string(status)+"; no automatic retry"};
+
+  const int max_attempts = is_direct ? 2 : 1;
+  DWORD last_status = 0;
+  bool confirmed_status = false;
+  for (int attempt = 0; attempt < max_attempts; ++attempt) {
+   if (attempt > 0) Sleep(400);
+   Handle conn(WinHttpConnect(session, host.c_str(), port, 0));
+   if (!conn) { confirmed_status = false; last_status = 0; continue; }
+   Handle req(WinHttpOpenRequest(conn.get(), L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+   if (!req) { confirmed_status = false; last_status = 0; continue; }
+   DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+   WinHttpSetOption(req.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
+
+   if (!WinHttpSendRequest(req.get(), headers.c_str(), DWORD(-1), body.data(), DWORD(body.size()), DWORD(body.size()), 0) ||
+       !WinHttpReceiveResponse(req.get(), nullptr)) {
+    confirmed_status = false;
+    last_status = 0;
+    continue;
+   }
+   DWORD status = 0, n = sizeof(status);
+   if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &n, WINHTTP_NO_HEADER_INDEX)) {
+    confirmed_status = false;
+    last_status = 0;
+    continue;
+   }
+   confirmed_status = true;
+   last_status = status;
+   if (status == 200 || status == 201 || status == 204)
+    return {true, status, is_direct ? "ITF.bot accepted the update" : "Discord accepted the message"};
+   if (!is_direct || status < 500)
+    break;
+  }
+
+  if (!confirmed_status)
+   return {false, 0, "Delivery unconfirmed (network error); check Discord before retrying"};
+  if (last_status == 401)
+   return {false, last_status, is_direct ? "ITF.bot 401 Unauthorized (即時送信用キーが無効です)" : "Discord 401 Unauthorized (トークンが無効です)"};
+  if (last_status == 403)
+   return {false, last_status, "Discord 403 Forbidden (チャンネルへの投稿権限がありません)"};
+  if (last_status == 404)
+   return {false, last_status, "Discord 404 Not Found (チャンネルIDが見つかりません)"};
+  return {false, last_status, "Discord HTTP " + std::to_string(last_status) + "; no automatic retry"};
  } catch(const std::exception& e){return {false,0,e.what()};}
 }
 }

@@ -123,7 +123,7 @@ struct Filter {
     mk::Result result=is_course ? mk::Result{} : recognizer.read(im);
     if(result.valid || (result.visible && result.anchors>=10 && result.pluses>=5)){course_gate.reset();}
     const uint64_t next_interval=
-     ((is_course && !course_gate.locked()) || result.anchors>=3 || result.visible) ? 125ULL :
+     ((is_course && !course_gate.locked()) || result.anchors>=3 || result.visible) ? 100ULL :
      (is_course ? 500ULL : 350ULL);
     capture_interval_ms.store(next_interval, std::memory_order_relaxed);
     auto payload=gate.observe(result,timestamp,enabled.load()&&!manual);
@@ -300,11 +300,11 @@ bool capture(obs_source_t* source){std::lock_guard<std::mutex> lock(registry_mut
 }
 MODULE_EXPORT void mk_test_start(obs_source_t* source){mk::start(source);}
 MODULE_EXPORT void mk_test_offline(void){test_offline=true;}
-MODULE_EXPORT void obs_module_post_load(void){blog(LOG_INFO,"[mk-rank-sender] v1.3.0 post_load begin; OBS=%s",obs_get_version_string()); try {mk::setup_dock();} catch(const std::exception& e){blog(LOG_ERROR,"[mk-rank-sender] dock exception: %s",e.what());}}
+MODULE_EXPORT void obs_module_post_load(void){blog(LOG_INFO,"[mk-rank-sender] v1.3.1 post_load begin; OBS=%s",obs_get_version_string()); try {mk::setup_dock();} catch(const std::exception& e){blog(LOG_ERROR,"[mk-rank-sender] dock exception: %s",e.what());}}
 MODULE_EXPORT void obs_module_unload(void){mk::shutdown_dock();}
 bool obs_module_load(void){
  obs_source_info info{};info.id="mk_rank_sender";info.type=OBS_SOURCE_TYPE_FILTER;info.output_flags=OBS_SOURCE_VIDEO;
  info.get_name=name;info.create=create;info.destroy=destroy;info.update=update;info.get_defaults=defaults;info.get_properties=properties;info.video_render=render;
- obs_register_source(&info);blog(LOG_INFO,"[mk-rank-sender] loaded v1.3.0");return true;
+ obs_register_source(&info);blog(LOG_INFO,"[mk-rank-sender] loaded v1.3.1");return true;
 }
 

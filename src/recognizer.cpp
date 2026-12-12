@@ -242,6 +242,22 @@ static bool try_deduce_from_enemy_cluster(const Image& source, Result& r, const 
  }
  return false;
 }
+void Recognizer::build_tag_slices() {
+ tag_slices_.clear();
+ tag_slices_.reserve(tags_.size());
+ for (size_t idx = 0; idx < tags_.size(); ++idx) {
+  const auto& t = tags_[idx];
+  const int pad = (t.h == 27) ? 0 : 4;
+  tag_slices_.push_back({
+   idx,
+   pad,
+   (t.h == 27) ? 1024 : 1020,
+   glyph_crop(t, pad, pad + 8),
+   glyph_crop(t, pad + 8, pad + 37),
+   glyph_crop(t, pad + 37, pad + 58)
+  });
+ }
+}
 Recognizer Recognizer::calibrate(const Image& source) {
  auto im=resize(source,width,height); Recognizer r;
  // Only the Latin prefix ITF. is stored, never the player's full name.
@@ -249,6 +265,7 @@ Recognizer Recognizer::calibrate(const Image& source) {
  r.tags_.push_back(r.tag_);
  r.plus_=pattern(im,1585,row_y(0)-10,23,28);
  for(int i=0;i<12;i++) r.ranks_[i]=pattern(im,837,row_y(i)-30,64,64); // rank outline retained for selected row
+ r.build_tag_slices();
  return r;
 }
 void Recognizer::save(const std::wstring& path) const {
@@ -285,6 +302,7 @@ Recognizer Recognizer::load(const std::wstring& path) {
  if(m=="MKR3"){uint32_t count=0;f.read(reinterpret_cast<char*>(&count),4);if(count>32)throw std::runtime_error("Too many opponent templates");r.opponents_.resize(count);for(auto& p:r.opponents_)read(p);}
  read(r.plus_);for(auto& p:r.ranks_)read(p);if(!f)throw std::runtime_error("Truncated templates");
  for(const auto& t:r.tags_)if(t.w<58||(t.h!=27&&t.h!=40))throw std::runtime_error("Unsupported ITF glyph template dimensions");
+ r.build_tag_slices();
  return r;
 }
 Recognizer Recognizer::load(const std::string& path) {
@@ -297,8 +315,8 @@ Result Recognizer::read(const Image& source) const {
  // On non-result gameplay frames (~95% of match time), this exits after 5 rows
  // without allocating a full-frame gray buffer or running any tag/plus templates.
  for(int i=0;i<12;++i) {
-  r.anchor[i]=match_roi(source,ranks_[i],837,row_y(i)-30,false,true,3,-3,3);
-  if(r.anchor[i]>=.65) r.anchors++;
+  r.anchor[i]=match_roi(source,ranks_[i],837,row_y(i)-30,false,true,4,-4,4);
+  if(r.anchor[i]>=.60) r.anchors++;
   if(r.anchors+(11-i)<8) break;
  }
  if(r.anchors<8) {
@@ -308,25 +326,6 @@ Result Recognizer::read(const Image& source) const {
  }
 
  // Phase 2: Result screen candidate (anchors >= 8). Match plus, ITF tags, and opponents via row ROIs.
- struct TagSlices {
-  const Pattern* full = nullptr;
-  int pad = 0;
-  int base_x = 1020;
-  Pattern initial, middle, final;
- };
- std::vector<TagSlices> tag_slices;
- tag_slices.reserve(tags_.size());
- for (const auto& t : tags_) {
-  const int pad = (t.h == 27) ? 0 : 4;
-  tag_slices.push_back({
-   &t,
-   pad,
-   (t.h == 27) ? 1024 : 1020,
-   glyph_crop(t, pad, pad + 8),
-   glyph_crop(t, pad + 8, pad + 37),
-   glyph_crop(t, pad + 37, pad + 58)
-  });
- }
  constexpr int kTagRoiX=1005, kTagRoiW=180, kTagRoiH=64;
  float tagRoi[kTagRoiW*kTagRoiH];
  std::array<bool, 12> is_ambiguous{};
@@ -346,8 +345,8 @@ Result Recognizer::read(const Image& source) const {
   };
 
   double best_tag=-1.0, best_initial=-1.0, best_middle=-1.0, best_final=-1.0;
-  for(const auto& ts : tag_slices) {
-   const auto& t = *ts.full;
+  for(const auto& ts : tag_slices_) {
+   const auto& t = tags_[ts.index];
    const int base_y=row_y(i)-t.h/2;
    const int base_x=ts.base_x;
    int dx=0, dy=0;
@@ -367,13 +366,13 @@ Result Recognizer::read(const Image& source) const {
    for(const auto& t : opponents_)
     r.opponent[i]=std::max(r.opponent[i],matchTagArea(t,1024,row_y(i)-t.h/2,4,-15,30,nullptr,nullptr));
   }
-  r.plus[i]=match_roi(source,plus_,1585,row_y(i)-10,inv,false,3,-3,3);
+  r.plus[i]=match_roi(source,plus_,1585,row_y(i)-10,inv,true,4,-4,4);
   const double weakest=std::min({best_initial,best_middle,best_final});
   const bool opponent_wins=r.opponent[i]>=.78&&r.opponent[i]-best_tag>=.08;
   const bool opponent_close=r.opponent[i]>=.70&&best_tag-r.opponent[i]<.08;
   if(best_tag>=.78&&weakest>=.65&&!opponent_close) r.ranks.push_back(i+1);
   else if(best_tag>=.55&&weakest>=.50&&!opponent_wins) { r.ambiguous++; is_ambiguous[i]=true; }
-  if(r.plus[i]>=.72) r.pluses++;
+  if(r.plus[i]>=.62) r.pluses++;
  }
  // The finish notice obscures the last row.  If five ITF. entries remain
  // visible, it proves the hidden local player is 12th rather than missing.

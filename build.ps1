@@ -28,7 +28,10 @@ if ($LASTEXITCODE) { throw 'Build failed' }
 & "$build\Release\rank-tool.exe" --self-test
 if ($LASTEXITCODE) { throw 'Tests failed' }
 
-$pkgRoot = "$PSScriptRoot\dist\mk-rank-sender-package"
+$cmText = Get-Content -LiteralPath "$PSScriptRoot\CMakeLists.txt" -Raw
+$version = if ($cmText -match 'project\(mk_rank_sender\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') { $Matches[1] } else { '1.3.1' }
+$pkgName = "6v6-sokuji-dock-v$version"
+$pkgRoot = "$PSScriptRoot\dist\$pkgName"
 $dist = "$pkgRoot\mk-rank-sender"
 if (Test-Path $pkgRoot) { Remove-Item -LiteralPath $pkgRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$dist\bin\64bit", "$dist\data" | Out-Null
@@ -39,5 +42,8 @@ foreach ($extra in @('install.bat', 'support.ps1', 'INSTALL.txt', 'README.txt'))
         Copy-Item -LiteralPath "$PSScriptRoot\$extra" -Destination "$pkgRoot\$extra" -Force
     }
 }
-Write-Output "Dist package created at $pkgRoot"
+$zipPath = "$PSScriptRoot\dist\$pkgName.zip"
+if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+Compress-Archive -Path "$pkgRoot\*" -DestinationPath $zipPath
+Write-Output "Dist package created at $zipPath"
 

@@ -14,11 +14,19 @@ struct Result {
  std::optional<std::string> message() const;
 };
 struct Pattern { int w=0,h=0; std::vector<float> data; };
+struct TagSlices {
+ size_t index = 0;
+ int pad = 0;
+ int base_x = 1020;
+ Pattern initial, middle, final;
+};
 class Recognizer {
  std::vector<Pattern> tags_;
+ std::vector<TagSlices> tag_slices_;
  std::vector<Pattern> opponents_;
  Pattern tag_,plus_;
  std::array<Pattern,12> ranks_;
+ void build_tag_slices();
 public:
  static Recognizer calibrate(const Image& source);
  void save(const std::wstring& path) const;
