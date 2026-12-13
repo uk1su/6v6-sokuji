@@ -96,6 +96,9 @@ elseif(APPLE)
   target_sources(mk-rank-sender PRIVATE data/templates.mkr)
   target_include_directories(mk-rank-sender PRIVATE ${LIBOBS_INCLUDE_DIR} ${OBS_FRONTEND_INCLUDE_DIR})
   target_link_libraries(mk-rank-sender PRIVATE rank-core ${LIBOBS_LIB} ${OBS_FRONTEND_LIB} Qt6::Widgets Qt6::Core Qt6::Gui)
-  set_target_properties(mk-rank-sender PROPERTIES BUILD_RPATH "${OBS_INSTALL_DIR}/Contents/Frameworks")
+  set_target_properties(mk-rank-sender PROPERTIES
+    BUILD_RPATH "@executable_path/../Frameworks;${OBS_INSTALL_DIR}/Contents/Frameworks"
+    INSTALL_RPATH "@executable_path/../Frameworks"
+  )
 endif()
 

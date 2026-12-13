@@ -2,51 +2,72 @@
 
 on:
   push:
-    branches: [ "**" ]
-  pull_request:
-    branches: [ "**" ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build-macos:
-    runs-on: macos-14 # Apple Silicon M1/M2/M3
+    runs-on: macos-14 # Apple Silicon
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install dependencies (Qt6 & build tools)
         run: |
-          brew update
-          brew install cmake qt@6 obs-studio || true
+          brew install cmake ninja qt@6
 
-      - name: Configure CMake
+      - name: Download OBS Studio headers and frameworks
         run: |
-          mkdir build
-          cd build
-          cmake .. \
+          curl -L -o obs.dmg "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-Apple.dmg"
+          hdiutil attach obs.dmg -mountpoint /Volumes/OBS -nobrowse
+          cp -R /Volumes/OBS/OBS.app /Applications/OBS.app
+          hdiutil detach /Volumes/OBS
+          git clone --depth 1 --branch 31.1.1 https://github.com/obsproject/obs-studio.git /tmp/obs-src
+
+      - name: Configure, Build & Test
+        env:
+          ITF_DEFAULT_INGEST_KEY: ${{ secrets.ITF_DEFAULT_INGEST_KEY }}
+        run: |
+          cmake -S . -B build-macos -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix obs-studio)"
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DOBS_SOURCE_DIR=/tmp/obs-src \
+            -DOBS_INSTALL_DIR=/Applications/OBS.app \
+            -DQT_SDK="$(brew --prefix qt@6)"
+          cmake --build build-macos --parallel 4
+          ctest --test-dir build-macos --output-on-failure
 
-      - name: Build Plugin & Test Tool
+      - name: Fixup Qt and rpath load commands
         run: |
-          cd build
-          cmake --build . --config Release -j$(sysctl -n hw.ncpu)
-          ctest --output-on-failure
+          BIN="build-macos/mk-rank-sender.plugin/Contents/MacOS/mk-rank-sender"
+          echo "=== Before fixup ==="
+          otool -L "$BIN"
+          while IFS= read -r dep; do
+            fw="$(echo "$dep" | sed -nE 's/.*\/(Qt[A-Za-z0-9_]+)\.framework.*/\1/p')"
+            if [ -n "$fw" ] && [[ "$dep" != @rpath/* ]]; then
+              install_name_tool -change "$dep" "@rpath/${fw}.framework/Versions/A/${fw}" "$BIN"
+            fi
+          done < <(otool -L "$BIN" | awk 'NR>1 {print $1}')
+          install_name_tool -add_rpath "@executable_path/../Frameworks" "$BIN" 2>/dev/null || true
+          echo "=== After fixup ==="
+          otool -L "$BIN"
+          if otool -L "$BIN" | grep -E '(/opt/homebrew/|/tmp/)' >/dev/null; then
+            echo "ERROR: Forbidden absolute path remains in otool -L output"
+            exit 1
+          fi
 
-      - name: Package macOS Distribution
+      - name: Package macOS ZIP
         run: |
-          mkdir -p dist/mk-rank-sender-mac
-          cp -R build/mk-rank-sender.plugin dist/mk-rank-sender-mac/
-          mkdir -p dist/mk-rank-sender-mac/mk-rank-sender.plugin/Contents/Resources/data
-          cp data/templates.mkr dist/mk-rank-sender-mac/mk-rank-sender.plugin/Contents/Resources/data/
-          cp install_mac.sh dist/mk-rank-sender-mac/install.sh
-          cp README_mac.txt dist/mk-rank-sender-mac/README.txt
-          chmod +x dist/mk-rank-sender-mac/install.sh
-          cd dist
-          zip -r mk-rank-sender-macos.zip mk-rank-sender-mac/
+          PKG="dist/mk-rank-sender-v1.3.1-macOS-arm64"
+          mkdir -p "$PKG"
+          cp -R build-macos/mk-rank-sender.plugin "$PKG/"
+          cp install.command install.sh README.txt INSTALL.txt "$PKG/"
+          chmod +x "$PKG/install.command" "$PKG/install.sh"
+          codesign --force --deep --sign - "$PKG/mk-rank-sender.plugin"
+          (cd dist && zip -r "mk-rank-sender-v1.3.1-macOS-arm64.zip" "mk-rank-sender-v1.3.1-macOS-arm64")
 
       - name: Upload macOS Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mk-rank-sender-macos
-          path: dist/mk-rank-sender-macos.zip
+          name: mk-rank-sender-macOS-arm64
+          path: dist/*.zip
