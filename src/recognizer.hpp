@@ -9,10 +9,12 @@ struct Result {
  std::array<double,12> tag{},tag_initial{},anchor{},plus{};
  std::array<double,12> tag_middle{},tag_final{},opponent{};
  int anchors=0,pluses=0,ambiguous=0;
+ int self_rank=0;
  bool visible=false,valid=false,twelfth_finished=false,deduced_by_enemy_cluster=false;
  std::string text() const;
  std::optional<std::string> message() const;
 };
+int detect_self_rank(const Image& image);
 struct Pattern { int w=0,h=0; std::vector<float> data; };
 struct TagSlices {
  size_t index = 0;

@@ -4,6 +4,8 @@
 #include <regex>
 #include <string>
 #include <stdexcept>
+#include <atomic>
+#include <chrono>
 
 namespace mk {
 
@@ -151,7 +153,49 @@ static std::string escape_json(const std::string& s) {
     return out;
 }
 
-Delivery post_ranks(const std::string& ranks) {
+void prewarm_connection() {
+    static std::atomic<uint64_t> last_activity_ms{0};
+    static std::atomic<bool> prewarm_running{false};
+    const uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t prev = last_activity_ms.load(std::memory_order_relaxed);
+    if (prev != 0 && now >= prev && (now - prev) < 20000ULL) return;
+    if (prewarm_running.exchange(true)) return;
+    @autoreleasepool {
+        try {
+            std::string conf = load_webhook_utf8();
+            std::string direct_endpoint, direct_channel, direct_key;
+            if (parse_itf_config(conf, direct_endpoint, direct_channel, direct_key)) {
+                NSURL* epUrl = [NSURL URLWithString:[NSString stringWithUTF8String:direct_endpoint.c_str()]];
+                if (epUrl && epUrl.scheme && epUrl.host) {
+                    NSURLComponents* comps = [[NSURLComponents alloc] init];
+                    comps.scheme = epUrl.scheme;
+                    comps.host = epUrl.host;
+                    comps.port = epUrl.port;
+                    comps.path = @"/health";
+                    NSURL* healthUrl = comps.URL;
+                    if (healthUrl) {
+                        NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:healthUrl];
+                        req.HTTPMethod = @"GET";
+                        req.timeoutInterval = 3.0;
+                        NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData*, NSURLResponse*, NSError*) {
+                            const uint64_t done = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count());
+                            last_activity_ms.store(done, std::memory_order_relaxed);
+                            prewarm_running.store(false);
+                        }];
+                        [task resume];
+                        return;
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+    prewarm_running.store(false);
+}
+
+Delivery post_ranks(const std::string& ranks, const std::string& image_path, int self_rank, const std::string& user_id) {
+    (void)image_path;
     try {
         if (ranks.empty() || ranks.size() > 200 || ranks.find_first_of("\r\n\t") != std::string::npos) {
             return {false, 0, "Invalid message"};
@@ -192,7 +236,16 @@ Delivery post_ranks(const std::string& ranks) {
             req.timeoutInterval = 5.0;
 
             std::string body;
-            if (is_direct) body = "{\"channel_id\":\"" + escape_json(direct_channel) + "\",\"text\":\"" + escape_json(ranks) + "\"}";
+            if (is_direct) {
+                body = "{\"channel_id\":\"" + escape_json(direct_channel) + "\",\"text\":\"" + escape_json(ranks) + "\"";
+                if (self_rank >= 1 && self_rank <= 12) {
+                    body += ",\"self_rank\":" + std::to_string(self_rank);
+                }
+                if (!user_id.empty()) {
+                    body += ",\"user_id\":\"" + escape_json(user_id) + "\"";
+                }
+                body += "}";
+            }
             else body = "{\"content\":\"" + escape_json(ranks) + "\",\"allowed_mentions\":{\"parse\":[]}}";
             req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
 

@@ -37,6 +37,10 @@ void store_webhook(const std::string& url);
 std::wstring load_webhook();
 std::string load_webhook_utf8();
 struct Delivery { bool ok=false; unsigned status=0; std::string detail; };
-Delivery post_ranks(const std::string& ranks, const std::string& image_path = "");
+void prewarm_connection();
+Delivery post_ranks(const std::string& ranks,
+                    const std::string& image_path = "",
+                    int self_rank = 0,
+                    const std::string& user_id = "");
 }
 

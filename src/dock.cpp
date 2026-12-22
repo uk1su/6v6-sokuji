@@ -22,6 +22,7 @@
 #include <QPixmap>
 #include <QDateTime>
 #include <QFrame>
+#include <QSettings>
 #include <filesystem>
 namespace {
 constexpr char dock_id[]="mk-rank-sender-dock";
@@ -76,6 +77,7 @@ public:
 
 class RankDock:public QWidget {
  QComboBox* sources;
+ QLineEdit* user_id_edit;
  QPushButton *begin,*end,*shoot,*open;
  QLabel *state,*rank,*count,*preview,*credential,*course;
  QTimer* timer;
@@ -91,10 +93,76 @@ class RankDock:public QWidget {
  obs_source_t* current_filter()const{return current?obs_weak_source_get_source(current):nullptr;}
  void release_current(){if(current){obs_weak_source_release(current);current=nullptr;}}
  void stop_current(){auto f=current_filter();if(f){mk::stop(f);obs_source_release(f);}}
+ static QString sanitize_user_id(QString raw) {
+  raw = raw.trimmed();
+  if(raw.startsWith("<@") && raw.endsWith('>')){
+   raw = raw.mid(2, raw.size() - 3);
+   if(raw.startsWith('!')) raw = raw.mid(1);
+   raw = raw.trimmed();
+  }
+  while(raw.startsWith('@')) raw.remove(0, 1);
+  raw = raw.trimmed();
+  if(raw.isEmpty() || raw.size() > 64) return {};
+  for(const QChar ch : raw){ if(ch.isSpace()) return {}; }
+  return raw;
+ }
+ QString cleaned_user_id() const {
+  return user_id_edit ? sanitize_user_id(user_id_edit->text()) : QString{};
+ }
+ QString load_lounge_user_id() const {
+  char* path = obs_module_config_path("dock.json");
+  if(!path) return {};
+  std::filesystem::path ini_path;
+  try {
+   ini_path = std::filesystem::u8path(path).parent_path().parent_path() / "mk8dx-quickscore" / "settings.ini";
+  } catch(...) {
+   bfree(path);
+   return {};
+  }
+  bfree(path);
+  std::error_code ec;
+  if(!std::filesystem::exists(ini_path, ec)) return {};
+  QSettings s(QString::fromStdString(ini_path.u8string()), QSettings::IniFormat);
+  return sanitize_user_id(s.value("discordUserId", "").toString());
+ }
+ QString effective_user_id() const {
+  const QString own = cleaned_user_id();
+  return own.isEmpty() ? load_lounge_user_id() : own;
+ }
+ void update_user_id_placeholder() {
+  if(!user_id_edit) return;
+  const QString lounge_uid = load_lounge_user_id();
+  if(!lounge_uid.isEmpty()) {
+   user_id_edit->setPlaceholderText(QString("ラウンジ設定を自動参照: %1").arg(lounge_uid));
+  } else {
+   user_id_edit->setPlaceholderText("Discordユーザー名 (例: uk.i) または数字ID");
+  }
+ }
+ void push_user_id(){
+  update_user_id_placeholder();
+  auto f=current_filter();
+  if(f){mk::set_user_id(f, effective_user_id().toStdString());obs_source_release(f);}
+ }
+ void load_dock_settings(){
+  char* path=obs_module_config_path("dock.json");if(!path)return;
+  auto settings=obs_data_create_from_json_file(path);
+  if(settings){
+   const QString uid=sanitize_user_id(QString::fromUtf8(obs_data_get_string(settings,"user_id")));
+   if(!uid.isEmpty()&&user_id_edit) user_id_edit->setText(uid);
+   const QString src=QString::fromUtf8(obs_data_get_string(settings,"source_uuid"));
+   if(!src.isEmpty()) saved_source_uuid=src;
+   obs_data_release(settings);
+  }
+  bfree(path);
+  update_user_id_placeholder();
+ }
  void store_selection(){
   char* path=obs_module_config_path("dock.json");if(!path)return;
   std::filesystem::create_directories(std::filesystem::u8path(path).parent_path());
-  auto settings=obs_data_create();obs_data_set_string(settings,"source_uuid",sources->currentData().toString().toUtf8().constData());obs_data_save_json_safe(settings,path,"tmp",nullptr);obs_data_release(settings);bfree(path);
+  auto settings=obs_data_create();
+  obs_data_set_string(settings,"source_uuid",sources->currentData().toString().toUtf8().constData());
+  obs_data_set_string(settings,"user_id",cleaned_user_id().toUtf8().constData());
+  obs_data_save_json_safe(settings,path,"tmp",nullptr);obs_data_release(settings);bfree(path);
  }
  obs_source_t* prepare(){
   auto uuid=sources->currentData().toString().toUtf8();auto source=obs_get_source_by_uuid(uuid.constData());
@@ -105,6 +173,8 @@ class RankDock:public QWidget {
   obs_source_release(source);
   if(!filter){state->setText("読み取りフィルターを作成できません。OBSログを確認してください。");return nullptr;}
   auto old=current_filter();if(old!=filter){if(old)mk::stop(old);release_current();current=obs_source_get_weak_source(filter);}obs_source_release(old);
+  update_user_id_placeholder();
+  mk::set_user_id(filter, effective_user_id().toStdString());
   try{store_selection();}catch(...){}
   return filter;
  }
@@ -166,11 +236,13 @@ class RankDock:public QWidget {
  }
 public:
  explicit RankDock(QWidget* parent=nullptr):QWidget(parent){
-  setObjectName("mkRankDock");setWindowTitle("即時集計 (v1.3.1)");setMinimumWidth(280);
+  setObjectName("mkRankDock");setWindowTitle("即時集計 (v1.3.2)");setMinimumWidth(280);
   auto layout=new QVBoxLayout(this);layout->setContentsMargins(12,12,12,12);layout->setSpacing(10);
    auto hint=new QLabel("ITF. のコース・順位をITF.botへ自動送信",this);hint->setWordWrap(true);layout->addWidget(hint);
   auto source_row=new QHBoxLayout;sources=new QComboBox(this);sources->setObjectName("sourceSelect");sources->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);sources->setMinimumContentsLength(15);source_row->addWidget(sources,1);
   auto reload=new QPushButton("更新",this);reload->setObjectName("sourceReload");source_row->addWidget(reload);layout->addLayout(source_row);
+  auto uid_row=new QHBoxLayout;uid_row->addWidget(new QLabel("自分ID:",this));
+  user_id_edit=new QLineEdit(this);user_id_edit->setObjectName("discordUserId");user_id_edit->setPlaceholderText("Discordユーザー名 (例: uk.i) または数字ID");user_id_edit->setToolTip("個人成績ダッシュボードに交流戦の自分順位を記録するためのDiscordユーザー名（例: uk.i）または数字ID");uid_row->addWidget(user_id_edit,1);layout->addLayout(uid_row);
   auto buttons=new QHBoxLayout;begin=new QPushButton("開始",this);end=new QPushButton("終了",this);begin->setObjectName("startButton");end->setObjectName("stopButton");begin->setMinimumHeight(38);end->setMinimumHeight(38);buttons->addWidget(begin);buttons->addWidget(end);layout->addLayout(buttons);
   shoot=new QPushButton("撮影",this);shoot->setObjectName("captureButton");shoot->setMinimumHeight(36);shoot->setToolTip("今の映像を保存・判定してDiscordへ送信します。停止中も使用できます。");layout->addWidget(shoot);
   state=new QLabel("停止中：映像ソースを選択してください。",this);state->setObjectName("statusLabel");state->setWordWrap(true);state->setMinimumHeight(48);layout->addWidget(state);
@@ -198,6 +270,15 @@ public:
    saved_source_uuid = sources->currentData().toString();
    try{store_selection();}catch(...){}
   });
+  connect(user_id_edit, &QLineEdit::editingFinished, this, [this]{
+   const QString cleaned = cleaned_user_id();
+   if(!cleaned.isEmpty() && cleaned != user_id_edit->text().trimmed()){
+    const QSignalBlocker blocker(user_id_edit);
+    user_id_edit->setText(cleaned);
+   }
+   push_user_id();
+   try{store_selection();}catch(...){}
+  });
   connect(reload,&QPushButton::clicked,this,[this]{refresh_sources();});
   connect(begin,&QPushButton::clicked,this,[this]{auto f=prepare();if(f){mk::start(f);obs_source_release(f);refresh();}});
   connect(end,&QPushButton::clicked,this,[this]{stop_current();refresh();});
@@ -213,8 +294,8 @@ public:
     }
    }
   });
-  timer=new QTimer(this);connect(timer,&QTimer::timeout,this,[this]{refresh();});timer->start(250);
-  refresh_sources();refresh();
+  timer=new QTimer(this);connect(timer,&QTimer::timeout,this,[this]{refresh();});timer->start(100);
+  load_dock_settings();refresh_sources();refresh();
  }
  ~RankDock() override{timer->stop();stop_current();release_current();}
 };
@@ -233,7 +314,7 @@ void setup_dock(){
  if(!QApplication::instance()){blog(LOG_ERROR,"[mk-rank-sender] dock failed: QApplication unavailable");return;}
  auto parent=static_cast<QWidget*>(obs_frontend_get_main_window());if(!parent){blog(LOG_ERROR,"[mk-rank-sender] dock failed: main window unavailable");return;}
  auto widget=new RankDock(parent);
- if(!obs_frontend_add_dock_by_id(dock_id,"即時集計 (v1.3.0)",widget)){blog(LOG_ERROR,"[mk-rank-sender] dock registration failed: duplicate dock ID or frontend unavailable");delete widget;return;}
+ if(!obs_frontend_add_dock_by_id(dock_id,"即時集計 (v1.3.2)",widget)){blog(LOG_ERROR,"[mk-rank-sender] dock registration failed: duplicate dock ID or frontend unavailable");delete widget;return;}
  dock=widget;registered=true;obs_frontend_add_event_callback(event,nullptr);
  blog(LOG_INFO,"[mk-rank-sender] dock registered successfully: mk-rank-sender-dock (see Docks menu)");
 }

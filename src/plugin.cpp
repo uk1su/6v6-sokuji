@@ -57,11 +57,11 @@ struct Filter {
  std::thread worker;
  std::atomic<bool> busy{false},enabled{false},send{true},manual_requested{false},monitor{false};
  std::atomic<unsigned> generation{0};
- std::atomic<uint64_t> capture_interval_ms{350};
+ std::atomic<uint64_t> capture_interval_ms{180};
  bool stop=false,pending=false,pending_manual=false;
  mk::Image frame,recycle_buf;
  uint64_t frame_time=0,last_capture=0;
- std::string status="停止中",ranks,image_path,current_course;
+ std::string status="停止中",ranks,image_path,current_course,user_id;
  unsigned sent=0;
  unsigned pending_generation=0;
  void set_status(const std::string& s){std::lock_guard<std::mutex> guard(mutex);status=s;}
@@ -79,6 +79,7 @@ struct Filter {
     if(current_course.empty()) current_course="（日本語OCR未導入）";
    }
    uint64_t last_held_capture=0;
+   uint64_t first_result_ms=0, first_valid_ms=0;
    unsigned active_generation=generation.load();
    for(;;){
     mk::Image im;uint64_t timestamp;unsigned gen;bool manual;
@@ -94,7 +95,7 @@ struct Filter {
      }
      busy=false;
     };
-    if(gen!=active_generation){gate.pause();course_gate.reset();capture_interval_ms.store(350,std::memory_order_relaxed);active_generation=gen;}
+    if(gen!=active_generation){gate.pause();course_gate.reset();first_result_ms=0;first_valid_ms=0;capture_interval_ms.store(180,std::memory_order_relaxed);active_generation=gen;}
     if(generation.load()!=gen){recycle_and_finish();continue;}
 
     bool is_course=course_rec.is_course_screen(im);
@@ -121,10 +122,18 @@ struct Filter {
     }
 
     mk::Result result=is_course ? mk::Result{} : recognizer.read(im);
-    if(result.valid || (result.visible && result.anchors>=10 && result.pluses>=5)){course_gate.reset();}
+    if(result.valid || (result.visible && result.anchors>=10 && result.pluses>=1)){course_gate.reset();}
+    if(!result.visible && result.anchors<3){
+     first_result_ms=0;
+     first_valid_ms=0;
+    }else{
+     if(first_result_ms==0) first_result_ms=timestamp;
+     if(result.valid && first_valid_ms==0) first_valid_ms=timestamp;
+     if(enabled.load() && send.load() && !test_offline.load()) mk::prewarm_connection();
+    }
     const uint64_t next_interval=
-     ((is_course && !course_gate.locked()) || result.anchors>=3 || result.visible) ? 100ULL :
-     (is_course ? 500ULL : 350ULL);
+     ((is_course && !course_gate.locked()) || result.anchors>=3 || result.visible) ? 50ULL :
+     (is_course ? 500ULL : 180ULL);
     capture_interval_ms.store(next_interval, std::memory_order_relaxed);
     auto payload=gate.observe(result,timestamp,enabled.load()&&!manual);
     if(manual&&!is_course)payload=gate.manual(result);
@@ -133,9 +142,7 @@ struct Filter {
     // Save the first held frame immediately, then at most one per five seconds.
     // This only controls PNG output; it never changes the recognition/send gate.
     const bool save_held=held_capture&&(!last_held_capture||timestamp-last_held_capture>=5000);
-    std::string saved_frame_path;
-    if(manual||payload||save_held){
-     if(save_held)last_held_capture=timestamp;
+    auto save_capture_png=[&](bool is_held)->std::string{
      std::string saved;
      try {
       char* config=obs_module_config_path("captures");
@@ -153,29 +160,59 @@ struct Filter {
        char file[128];
        std::snprintf(file,sizeof(file),"%04d%02d%02d-%02d%02d%02d-%03d%s.png",
            tm_buf.tm_year+1900,tm_buf.tm_mon+1,tm_buf.tm_mday,
-           tm_buf.tm_hour,tm_buf.tm_min,tm_buf.tm_sec,int(ms.count()),save_held?"-held":"");
+           tm_buf.tm_hour,tm_buf.tm_min,tm_buf.tm_sec,int(ms.count()),is_held?"-held":"");
        auto path=dir/file;mk::save_image(im,path.wstring());saved=path.u8string();
        prune_captures(dir, 60);
-       saved_frame_path=saved;
-       if(save_held)blog(LOG_INFO,"[mk-rank-sender] held capture saved: %s",saved.c_str());
+       if(is_held)blog(LOG_INFO,"[mk-rank-sender] held capture saved: %s",saved.c_str());
       }
      }catch(const std::exception& e){blog(LOG_WARNING,"[mk-rank-sender] capture save failed: %s",e.what());}
+     return saved;
+    };
+
+    const bool needs_image_upload = payload && !result.valid;
+    std::string saved_frame_path;
+    if(needs_image_upload || (!payload && (manual||save_held))){
+     if(save_held)last_held_capture=timestamp;
+     saved_frame_path = save_capture_png(save_held);
+     std::lock_guard<std::mutex> guard(mutex);
+     if (payload) ranks = *payload;
+     else if (manual && result.valid) ranks = result.text();
+     if (!saved_frame_path.empty()) image_path = saved_frame_path;
+    }
+
+    if(payload){
+     const int self_rank = result.valid ? result.self_rank : 0;
+     std::string uid;
+     const bool will_send = (send.load()||manual)&&!test_offline.load();
      {
       std::lock_guard<std::mutex> guard(mutex);
-      if (payload) ranks = *payload;
-      else if (manual && result.valid) ranks = result.text();
-      image_path = saved;
+      uid = user_id;
+      ranks = *payload;
+      if (will_send) status = "送信中：" + *payload;
      }
-    }
-    if(payload){
-     if((send.load()||manual)&&!test_offline.load()){
-      auto d=mk::post_ranks(*payload, saved_frame_path);
+     if(will_send){
+      // Valid 6-player results do not need the ~2.5MB Base64 PNG upload; send text immediately.
+      const uint64_t post_start = now_ms();
+      auto d=mk::post_ranks(*payload, needs_image_upload ? saved_frame_path : std::string{}, self_rank, uid);
+      const uint64_t post_end = now_ms();
+      const uint64_t seen_to_send = first_result_ms ? (post_start - first_result_ms) : 0;
+      const uint64_t valid_to_send = first_valid_ms ? (post_start - first_valid_ms) : 0;
       set_status((d.ok?"送信済み：":"送信を確認できません：")+*payload+" / "+d.detail);
-      blog(d.ok?LOG_INFO:LOG_WARNING,"[mk-rank-sender] %s: %s",payload->c_str(),d.detail.c_str());
+      blog(d.ok?LOG_INFO:LOG_WARNING,"[mk-rank-sender] %s (self_rank=%d, user_id=%s): %s",payload->c_str(),self_rank,uid.c_str(),d.detail.c_str());
+      blog(LOG_INFO,"[mk-rank-sender] timing: seen->send=%llums valid->send=%llums http=%llums",
+           static_cast<unsigned long long>(seen_to_send),
+           static_cast<unsigned long long>(valid_to_send),
+           static_cast<unsigned long long>(post_end - post_start));
       if(d.ok){std::lock_guard<std::mutex> guard(mutex);++sent;}
      }else{
       set_status("テスト検出："+*payload+"（Discord送信OFF）");
-      blog(LOG_INFO,"[mk-rank-sender] dry-run ranks=%s",payload->c_str());
+      blog(LOG_INFO,"[mk-rank-sender] dry-run ranks=%s self_rank=%d user_id=%s",payload->c_str(),self_rank,uid.c_str());
+     }
+     if(!needs_image_upload){
+      saved_frame_path = save_capture_png(false);
+      std::lock_guard<std::mutex> guard(mutex);
+      ranks = *payload;
+      if(!saved_frame_path.empty()) image_path = saved_frame_path;
      }
     }else if(manual&&!is_course&&result.message()){set_status("撮影完了（同じリザルトのため再送信しません）");
     }else if(manual||(result.visible&&gate.armed()&&!result.valid&&enabled.load())){
@@ -297,14 +334,15 @@ Snapshot snapshot(obs_source_t* source){
 void start(obs_source_t* source){std::lock_guard<std::mutex> lock(registry_mutex);auto it=registry.find(source);if(it!=registry.end()){auto f=it->second;++f->generation;f->enabled=true;f->set_status("読み取り中：リザルト以外の画面を3秒映してください");}}
 void stop(obs_source_t* source){std::lock_guard<std::mutex> lock(registry_mutex);auto it=registry.find(source);if(it!=registry.end()){auto f=it->second;++f->generation;f->enabled=false;f->manual_requested=false;f->set_status("停止中（送信処理中の場合は完了を待ちます）");}}
 bool capture(obs_source_t* source){std::lock_guard<std::mutex> lock(registry_mutex);auto it=registry.find(source);if(it==registry.end())return false;auto f=it->second;if(f->manual_requested.exchange(true))return false;f->set_status("撮影待ち：対象の映像をOBSに表示してください");return true;}
+void set_user_id(obs_source_t* source, const std::string& uid){std::lock_guard<std::mutex> lock(registry_mutex);auto it=registry.find(source);if(it==registry.end())return;auto f=it->second;std::lock_guard<std::mutex> guard(f->mutex);f->user_id=uid;}
 }
 MODULE_EXPORT void mk_test_start(obs_source_t* source){mk::start(source);}
 MODULE_EXPORT void mk_test_offline(void){test_offline=true;}
-MODULE_EXPORT void obs_module_post_load(void){blog(LOG_INFO,"[mk-rank-sender] v1.3.1 post_load begin; OBS=%s",obs_get_version_string()); try {mk::setup_dock();} catch(const std::exception& e){blog(LOG_ERROR,"[mk-rank-sender] dock exception: %s",e.what());}}
+MODULE_EXPORT void obs_module_post_load(void){blog(LOG_INFO,"[mk-rank-sender] v1.3.2 post_load begin; OBS=%s",obs_get_version_string()); try {mk::setup_dock();} catch(const std::exception& e){blog(LOG_ERROR,"[mk-rank-sender] dock exception: %s",e.what());}}
 MODULE_EXPORT void obs_module_unload(void){mk::shutdown_dock();}
 bool obs_module_load(void){
  obs_source_info info{};info.id="mk_rank_sender";info.type=OBS_SOURCE_TYPE_FILTER;info.output_flags=OBS_SOURCE_VIDEO;
  info.get_name=name;info.create=create;info.destroy=destroy;info.update=update;info.get_defaults=defaults;info.get_properties=properties;info.video_render=render;
- obs_register_source(&info);blog(LOG_INFO,"[mk-rank-sender] loaded v1.3.1");return true;
+ obs_register_source(&info);blog(LOG_INFO,"[mk-rank-sender] loaded v1.3.2");return true;
 }
 

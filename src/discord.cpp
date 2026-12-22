@@ -10,6 +10,9 @@
 #include <vector>
 #include <filesystem>
 #include <mutex>
+#include <atomic>
+#include <thread>
+#include <chrono>
 
 namespace mk {
 
@@ -74,12 +77,28 @@ bool valid_webhook(const std::wstring& url) {
  return valid_destination(s);
 }
 
+static std::mutex& webhook_cache_mutex() {
+ static std::mutex m;
+ return m;
+}
+static std::string& webhook_cache_value() {
+ static std::string v;
+ return v;
+}
+static bool& webhook_cache_valid() {
+ static bool ok = false;
+ return ok;
+}
+
 void store_webhook(const std::wstring& url) {
  if(!valid_webhook(url))throw std::runtime_error("Invalid Discord destination");
  CREDENTIALW c{};c.Type=CRED_TYPE_GENERIC;c.TargetName=const_cast<wchar_t*>(credential_name);
  c.CredentialBlobSize=DWORD(url.size()*sizeof(wchar_t));c.CredentialBlob=reinterpret_cast<BYTE*>(const_cast<wchar_t*>(url.data()));
  c.Persist=CRED_PERSIST_LOCAL_MACHINE;
  if(!CredWriteW(&c,0))throw std::runtime_error("Could not save Windows credential");
+ std::lock_guard<std::mutex> lock(webhook_cache_mutex());
+ webhook_cache_valid() = false;
+ webhook_cache_value().clear();
 }
 
 void store_webhook(const std::string& url) {
@@ -102,7 +121,7 @@ std::wstring load_webhook() {
  return w;
 }
 
-std::string load_webhook_utf8() {
+static std::string load_webhook_utf8_uncached() {
  auto w=load_webhook();
  int n=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);
  std::string s(n,0);WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr);
@@ -120,6 +139,15 @@ std::string load_webhook_utf8() {
   return make_itf_destination(old_ch);
  }
  return make_itf_destination();
+}
+
+std::string load_webhook_utf8() {
+ std::lock_guard<std::mutex> lock(webhook_cache_mutex());
+ if (!webhook_cache_valid()) {
+  webhook_cache_value() = load_webhook_utf8_uncached();
+  webhook_cache_valid() = true;
+ }
+ return webhook_cache_value();
 }
 
 struct Close {void operator()(void* h)const{if(h)WinHttpCloseHandle(h);}};
@@ -186,7 +214,76 @@ static HINTERNET get_shared_winhttp_session() {
  return shared_session.get();
 }
 
-Delivery post_ranks(const std::string& ranks, const std::string& image_path) {
+static uint64_t steady_ms() {
+ return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+     std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+static std::atomic<uint64_t>& last_activity_ms() {
+ static std::atomic<uint64_t> ts{0};
+ return ts;
+}
+
+static void drain_response(HINTERNET req) {
+ char buf[1024];
+ size_t total = 0;
+ while (total < 4096) {
+  DWORD avail = 0;
+  if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+  DWORD to_read = (avail < sizeof(buf)) ? avail : DWORD(sizeof(buf));
+  DWORD read = 0;
+  if (!WinHttpReadData(req, buf, to_read, &read) || read == 0) break;
+  total += read;
+ }
+}
+
+void prewarm_connection() {
+ static std::atomic<bool> prewarm_running{false};
+ const uint64_t now = steady_ms();
+ const uint64_t prev = last_activity_ms().load(std::memory_order_relaxed);
+ if (prev != 0 && now >= prev && (now - prev) < 20000ULL) return;
+ if (prewarm_running.exchange(true)) return;
+ std::thread([] {
+  try {
+   auto conf = load_webhook_utf8();
+   std::string direct_endpoint, direct_channel, direct_key;
+   if (parse_itf_config(conf, direct_endpoint, direct_channel, direct_key)) {
+    int nu = MultiByteToWideChar(CP_UTF8, 0, direct_endpoint.data(), int(direct_endpoint.size()), nullptr, 0);
+    std::wstring url(nu, 0);
+    MultiByteToWideChar(CP_UTF8, 0, direct_endpoint.data(), int(direct_endpoint.size()), url.data(), nu);
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwHostNameLength = DWORD(-1);
+    parts.dwUrlPathLength = DWORD(-1);
+    parts.dwExtraInfoLength = DWORD(-1);
+    if (WinHttpCrackUrl(url.c_str(), DWORD(url.size()), 0, &parts)) {
+     std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+     INTERNET_PORT port = parts.nPort;
+     HINTERNET session = get_shared_winhttp_session();
+     if (session) {
+      Handle conn(WinHttpConnect(session, host.c_str(), port, 0));
+      if (conn) {
+       Handle req(WinHttpOpenRequest(conn.get(), L"GET", L"/health", nullptr, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+       if (req) {
+        DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(req.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
+        if (WinHttpSendRequest(req.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(req.get(), nullptr)) {
+         drain_response(req.get());
+        }
+       }
+      }
+     }
+    }
+   }
+  } catch (...) {}
+  last_activity_ms().store(steady_ms(), std::memory_order_relaxed);
+  prewarm_running.store(false);
+ }).detach();
+}
+
+Delivery post_ranks(const std::string& ranks, const std::string& image_path, int self_rank, const std::string& user_id) {
  try {
   if(ranks.empty()||ranks.size()>200||ranks.find_first_of("\r\n\t")!=std::string::npos)return {false,0,"Invalid message"};
   auto conf = load_webhook_utf8();
@@ -236,6 +333,12 @@ Delivery post_ranks(const std::string& ranks, const std::string& image_path) {
     if (!bytes.empty()) img_b64 = base64_encode(bytes);
    }
    body = "{\"channel_id\":\"" + escape_json(direct_channel) + "\",\"text\":\"" + escape_json(ranks) + "\"";
+   if (self_rank >= 1 && self_rank <= 12) {
+    body += ",\"self_rank\":" + std::to_string(self_rank);
+   }
+   if (!user_id.empty()) {
+    body += ",\"user_id\":\"" + escape_json(user_id) + "\"";
+   }
    if (!img_b64.empty()) {
     body += ",\"image_base64\":\"" + img_b64 + "\"";
    }
@@ -270,6 +373,8 @@ Delivery post_ranks(const std::string& ranks, const std::string& image_path) {
    }
    confirmed_status = true;
    last_status = status;
+   drain_response(req.get());
+   last_activity_ms().store(steady_ms(), std::memory_order_relaxed);
    if (status == 200 || status == 201 || status == 204)
     return {true, status, is_direct ? "ITF.bot accepted the update" : "Discord accepted the message"};
    if (!is_direct || status < 500)

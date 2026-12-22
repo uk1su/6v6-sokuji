@@ -97,13 +97,17 @@ static void self_test(){
  Gate g;require(!g.observe(r,100),"Startup cannot send");
  for(uint64_t t=200;t<=3500;t+=100)require(!g.observe(no,t),"Blank cannot send");
  require(g.armed(),"Arm after absent screen");
- require(!g.observe(r,3600)&&!g.observe(r,3725),"Wait for stable frames");
- require(g.observe(r,3850).value_or("")=="24561112","Stable result");
+ require(!g.observe(r,3600)&&!g.observe(r,3630),"Wait for 2 stable frames >= 50ms");
+ require(g.observe(r,3660).value_or("")=="24561112","Stable result");
  for(uint64_t t=4000;t<10000;t+=125)require(!g.observe(r,t),"Duplicate result");
  auto different=r;different.ranks={1,2,3,4,5,6};
  for(uint64_t t=10000;t<12000;t+=125)require(!g.observe(different,t),"Reordered total cannot send");
  for(uint64_t t=12000;t<=15300;t+=100)g.observe(no,t);
- g.observe(r,15400);g.observe(r,15525);require(bool(g.observe(r,15650)),"Identical ranks in next race must send");
+ g.observe(r,15400);require(bool(g.observe(r,15460)),"Identical ranks in next race must send");
+ g.reset();for(uint64_t t=100;t<=3400;t+=100)g.observe(no,t);
+ auto clustered=r;clustered.deduced_by_enemy_cluster=true;
+ require(!g.observe(clustered,3500)&&!g.observe(clustered,3560),"Clustered deduction waits >= 120ms");
+ require(g.observe(clustered,3630).value_or("")=="24561112","Clustered deduction sends after 120ms");
  g.reset();for(uint64_t t=100;t<=3400;t+=100)g.observe(no,t);
  auto invalid=r;invalid.valid=false;
  for(uint64_t t=3500;t<4500;t+=125)require(!g.observe(invalid,t),"Ambiguous frame");
@@ -198,7 +202,7 @@ static void cluster_tests(const Recognizer& recognizer, const Image& original){
  int itf_row=-1, enemy_row=-1;
  for(int i=0;i<12;i++){
   if(std::find(base.ranks.begin(),base.ranks.end(),i+1)!=base.ranks.end()){
-   if(itf_row<0) itf_row=i;
+   if(itf_row<0 && base.tag[i]>=.78) itf_row=i;
   } else {
    if(enemy_row<0) enemy_row=i;
   }

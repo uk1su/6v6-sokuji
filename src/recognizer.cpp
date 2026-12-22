@@ -46,25 +46,66 @@ static double match_roi_buf(const float* roi, int roiW, int offsetX, int offsetY
  const double pvariance=psq-psum*psum/n;
  if(pvariance<=.001) return -1.0;
  double best=-1.0;
- for(int dy=-radius_y;dy<=radius_y;++dy){
-  for(int dx=min_dx;dx<=max_dx;++dx){
-   float sum=0.0f, sq=0.0f, dot=0.0f;
-   const int baseY=offsetY+dy;
-   const int baseX=offsetX+dx;
-   for(int j=0;j<p.h;j+=step){
-    const float* rRow=roi+size_t(baseY+j)*size_t(roiW)+baseX;
-    const float* pRow=p.data.data()+size_t(j)*size_t(p.w);
-    for(int i=0;i<p.w;i+=step){
-     const float v=rRow[i];
-     sum+=v;
-     sq+=v*v;
-     dot+=v*pRow[i];
+ auto eval_pos = [&](int dy, int dx) -> double {
+  float sum=0.0f, sq=0.0f, dot=0.0f;
+  const int baseY=offsetY+dy;
+  const int baseX=offsetX+dx;
+  for(int j=0;j<p.h;j+=step){
+   const float* rRow=roi+size_t(baseY+j)*size_t(roiW)+baseX;
+   const float* pRow=p.data.data()+size_t(j)*size_t(p.w);
+   for(int i=0;i<p.w;i+=step){
+    const float v=rRow[i];
+    sum+=v;
+    sq+=v*v;
+    dot+=v*pRow[i];
+   }
+  }
+  const double variance=double(sq)-double(sum)*double(sum)/n;
+  if(variance<=100.0) return -1.0;
+  const double corr=(double(dot)-double(sum)*psum/n)/std::sqrt(variance*pvariance);
+  return both?std::abs(corr):(inv?-corr:corr);
+ };
+
+ if((max_dx-min_dx)>=8 || radius_y>=4){
+  double top1=-1.0, top2=-1.0;
+  int dx1=min_dx, dy1=-radius_y, dx2=min_dx, dy2=-radius_y;
+  for(int dy=-radius_y; dy<=radius_y; dy+=2){
+   for(int dx=min_dx; dx<=max_dx; dx+=2){
+    const double score=eval_pos(dy, dx);
+    if(score>top1){
+     top2=top1; dx2=dx1; dy2=dy1;
+     top1=score; dx1=dx; dy1=dy;
+    } else if(score>top2){
+     top2=score; dx2=dx; dy2=dy;
+    }
+    if(score>best){
+     best=score;
+     if(found_dx)*found_dx=dx;
+     if(found_dy)*found_dy=dy;
     }
    }
-   const double variance=double(sq)-double(sum)*double(sum)/n;
-   if(variance>100.0){
-    const double corr=(double(dot)-double(sum)*psum/n)/std::sqrt(variance*pvariance);
-    const double score=both?std::abs(corr):(inv?-corr:corr);
+  }
+  auto refine_around = [&](int cx, int cy){
+   const int y0=std::max(-radius_y, cy-1), y1=std::min(radius_y, cy+1);
+   const int x0=std::max(min_dx, cx-1), x1=std::min(max_dx, cx+1);
+   for(int dy=y0; dy<=y1; ++dy){
+    for(int dx=x0; dx<=x1; ++dx){
+     if(((dy - (-radius_y)) % 2 == 0) && ((dx - min_dx) % 2 == 0)) continue;
+     const double score=eval_pos(dy, dx);
+     if(score>best){
+      best=score;
+      if(found_dx)*found_dx=dx;
+      if(found_dy)*found_dy=dy;
+     }
+    }
+   }
+  };
+  if(top1>-1.0) refine_around(dx1, dy1);
+  if(top2>-1.0) refine_around(dx2, dy2);
+ } else {
+  for(int dy=-radius_y;dy<=radius_y;++dy){
+   for(int dx=min_dx;dx<=max_dx;++dx){
+    const double score=eval_pos(dy, dx);
     if(score>best){
      best=score;
      if(found_dx)*found_dx=dx;
@@ -105,7 +146,7 @@ static double match_roi(const Image& source, const Pattern& p, int x, int y,
  return match_roi_buf(roi, roiW, -min_dx, radius_y, p, inv, both, radius_y, min_dx, max_dx, found_dx, found_dy);
 }
 static int find_name_start_x(const Image& source, int row, bool inv) {
- constexpr int kScanMinX = 1016, kScanMaxX = 1100, kBgMaxX = 1160;
+ constexpr int kScanMinX = 1018, kScanMaxX = 1100, kBgMaxX = 1160;
  const int y0 = row_y(row) - 13;
  const int y1 = row_y(row) + 13;
  if (y0 < 0 || y1 >= height) return -1;
@@ -126,15 +167,18 @@ static int find_name_start_x(const Image& source, int row, bool inv) {
  bool prev_hit = false;
  int prev_x = -1;
  for (int x = kScanMinX; x <= kScanMaxX; ++x) {
-  float col_max = 0.0f;
+  int strong_px = 0;
+  int weak_px = 0;
   for (int y = y0; y <= y1; ++y) {
    float v = luminance(source.at(x, y));
    if (inv) v = 255.0f - v;
-   if (v > col_max) col_max = v;
+   const float diff = v - bg;
+   if (diff >= 55.0f) ++strong_px;
+   if (diff >= 32.0f) ++weak_px;
   }
-  const float diff = col_max - bg;
-  if (diff >= 45.0f) return x;
-  const bool hit = (diff >= 28.0f);
+  // Require multiple pixels vertically so a single icon-edge pixel cannot trigger early.
+  if (strong_px >= 3) return x;
+  const bool hit = (weak_px >= 3);
   if (hit && prev_hit) return prev_x;
   prev_hit = hit;
   prev_x = x;
@@ -195,9 +239,9 @@ static bool try_deduce_from_enemy_cluster(const Image& source, Result& r, const 
     double s = -1.0;
     if (valid_pat[a] && valid_pat[b]) {
      const double s_ab = match_roi_buf(rois[b].data(), kClusterRoiW, px[b] - kClusterRoiX, 7,
-                                       pats[a], inv[b], false, 2, -4, 4, nullptr, nullptr);
+                                       pats[a], inv[b], false, 2, -10, 10, nullptr, nullptr);
      const double s_ba = match_roi_buf(rois[a].data(), kClusterRoiW, px[a] - kClusterRoiX, 7,
-                                       pats[b], inv[a], false, 2, -4, 4, nullptr, nullptr);
+                                       pats[b], inv[a], false, 2, -10, 10, nullptr, nullptr);
      s = std::min(s_ab, s_ba);
     }
     sim[a][b] = sim[b][a] = s;
@@ -389,10 +433,62 @@ Result Recognizer::read(const Image& source) const {
   if(r.tag[11]>=.55&&weakest>=.50&&!opponent_wins&&r.ambiguous>0)--r.ambiguous;
  }
  try_deduce_from_enemy_cluster(source, r, is_ambiguous);
+ r.self_rank = detect_self_rank(source);
+ if (r.self_rank == 0 && r.twelfth_finished) r.self_rank = 12;
+ if (r.self_rank >= 1 && r.self_rank <= 12 &&
+     r.ranks.size() == 5 && r.anchors >= 11 && r.pluses >= 2 &&
+     std::find(r.ranks.begin(), r.ranks.end(), r.self_rank) == r.ranks.end() &&
+     r.opponent[r.self_rank - 1] < 0.78) {
+  r.ranks.push_back(r.self_rank);
+  std::sort(r.ranks.begin(), r.ranks.end());
+  if (is_ambiguous[r.self_rank - 1] && r.ambiguous > 0) --r.ambiguous;
+ }
  r.visible=r.anchors>=9;
  r.valid=(r.anchors==12 || (finished_in_twelfth && r.anchors>=11)) &&
-         r.pluses>=5 && r.ranks.size()==6 && r.ambiguous==0;
+         r.pluses>=1 && r.ranks.size()==6 && r.ambiguous==0;
  return r;
+}
+int detect_self_rank(const Image& source) {
+ if (source.w < 100 || source.h < 100 || source.pixels.empty()) return 0;
+ Image im = (source.w == width && source.h == height) ? source : resize(source, width, height);
+ int best_row = -1;
+ double best_yellow = -1e9;
+ double second_yellow = -1e9;
+ double best_r = 0.0, best_g = 0.0, best_b = 0.0;
+ for (int row = 0; row < 12; ++row) {
+  const int base_y = 85 + 78 * row;
+  double r_sum = 0.0, g_sum = 0.0, b_sum = 0.0;
+  int count = 0;
+  for (int y = base_y + 2; y <= base_y + 5; ++y) {
+   for (int x = 1013; x < 1250; x += 6) {
+    const uint8_t* px = im.at(x, y); // BGRA
+    b_sum += px[0];
+    g_sum += px[1];
+    r_sum += px[2];
+    ++count;
+   }
+  }
+  if (count == 0) continue;
+  const double ar = r_sum / count;
+  const double ag = g_sum / count;
+  const double ab = b_sum / count;
+  const double yel = 0.5 * (ar + ag) - ab;
+  if (yel > best_yellow) {
+   second_yellow = best_yellow;
+   best_yellow = yel;
+   best_row = row;
+   best_r = ar;
+   best_g = ag;
+   best_b = ab;
+  } else if (yel > second_yellow) {
+   second_yellow = yel;
+  }
+ }
+ if (best_row >= 0 && best_yellow >= 95.0 && (best_yellow - second_yellow) >= 35.0 &&
+     best_r >= 150.0 && best_g >= 130.0 && best_b <= 130.0) {
+  return best_row + 1;
+ }
+ return 0;
 }
 std::string Result::text() const {std::string s;for(int v:ranks)s+=std::to_string(v);return s;}
 void Recognizer::add_opponent(const Image& source,int row){
@@ -421,7 +517,9 @@ std::optional<std::string> Gate::observe(const Result& r,uint64_t now,bool allow
  // so send on the first captured frame before the notice disappears.
  if(r.twelfth_finished){locked_=true;return msg;}
  auto text=*msg;if(candidate_!=text){candidate_=text;first_=now;count_=1;return {};}
- if(++count_>=3&&now-first_>=(r.valid?250ULL:750ULL)){locked_=true;return text;}
+ const int required_count=r.valid?2:3;
+ const uint64_t required_ms=r.valid?(r.deduced_by_enemy_cluster?120ULL:50ULL):750ULL;
+ if(++count_>=required_count&&now-first_>=required_ms){locked_=true;return text;}
  return {};
 }
 }
