@@ -1,5 +1,4 @@
 #include "control.hpp"
-#include "discord.hpp"
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <QApplication>
@@ -12,82 +11,24 @@
 #include <QLabel>
 #include <QTimer>
 #include <QPointer>
-#include <QDesktopServices>
-#include <QUrl>
-#include <QDialog>
-#include <QTabWidget>
-#include <QRadioButton>
-#include <QDialogButtonBox>
 #include <QLineEdit>
-#include <QPixmap>
-#include <QDateTime>
-#include <QFrame>
 #include <QSettings>
 #include <filesystem>
 namespace {
 constexpr char dock_id[]="mk-rank-sender-dock";
 
-class DestinationDialog : public QDialog {
-public:
- QLineEdit* channel_edit;
-
- explicit DestinationDialog(QWidget* parent=nullptr) : QDialog(parent) {
-  setWindowTitle("送信先チャンネル設定");
-  setMinimumWidth(380);
-  auto main_layout = new QVBoxLayout(this);
-  main_layout->setSpacing(12);
-
-  auto desc = new QLabel("ITF.bot 経由で即時集計チャンネルへ送信します。\nBotトークンやAPIキーの入力は不要です。", this);
-  desc->setWordWrap(true);
-  main_layout->addWidget(desc);
-
-  main_layout->addWidget(new QLabel("送信先チャンネル（URL または チャンネルID）：", this));
-  channel_edit = new QLineEdit(this);
-  channel_edit->setPlaceholderText(QString::fromStdString(mk::default_itf_channel));
-  main_layout->addWidget(channel_edit);
-
-  auto btn_box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-  main_layout->addWidget(btn_box);
-  connect(btn_box, &QDialogButtonBox::accepted, this, &QDialog::accept);
-  connect(btn_box, &QDialogButtonBox::rejected, this, &QDialog::reject);
-
-  std::string ch = mk::default_itf_channel;
-  try {
-   std::string current = mk::load_webhook_utf8();
-   std::string ep, cid, k;
-   if (mk::parse_itf_destination(current, ep, cid, k)) {
-    ch = cid;
-   }
-  } catch (...) {}
-  channel_edit->setText(QString::fromStdString(ch));
- }
-
- std::string get_destination() const {
-  QString ch = channel_edit->text().trimmed();
-  if (ch.startsWith("https://discord.com/channels/")) {
-   int last_slash = ch.lastIndexOf('/');
-   if (last_slash != -1) ch = ch.mid(last_slash + 1);
-  }
-  if (ch.isEmpty()) {
-   ch = QString::fromStdString(mk::default_itf_channel);
-  }
-  return mk::make_itf_destination(ch.toStdString());
- }
-};
-
 class RankDock:public QWidget {
  QComboBox* sources;
  QLineEdit* user_id_edit;
- QPushButton *begin,*end,*shoot,*open;
- QLabel *state,*rank,*count,*preview,*credential,*course;
+ QPushButton *begin,*end;
+ QLabel *state,*rank,*count,*course;
  QTimer* timer;
  obs_weak_source_t* current=nullptr;
- QString last_image;
  QString last_copied_rank;
  QString last_copied_course;
  QString saved_source_uuid;
  bool has_last_snapshot = false;
- bool last_exists = false, last_running = false, last_busy = false;
+ bool last_exists = false, last_running = false;
  std::string last_status, last_ranks, last_course;
  unsigned last_sent = 0;
  obs_source_t* current_filter()const{return current?obs_weak_source_get_source(current):nullptr;}
@@ -221,51 +162,31 @@ class RankDock:public QWidget {
     course->setText(QString("コース：%1").arg(s.course.empty() ? "—" : QString::fromUtf8(s.course)));
     last_course = s.course;
    }
-   if(!has_last_snapshot || !last_exists || s.running != last_running || s.busy != last_busy){
-    begin->setEnabled(!s.running&&!s.busy);end->setEnabled(s.running||s.busy);shoot->setEnabled(!s.busy);
-    sources->setEnabled(!s.running&&!s.busy);
-    last_running = s.running; last_busy = s.busy;
+   if(!has_last_snapshot || !last_exists || s.running != last_running){
+    begin->setEnabled(!s.running);end->setEnabled(s.running);
+    sources->setEnabled(!s.running);
+    last_running = s.running;
    }
-   QString path=QString::fromUtf8(s.image);
-   if(!path.isEmpty()&&path!=last_image){last_image=path;QPixmap pix(path);preview->setPixmap(pix.scaled(320,180,Qt::KeepAspectRatio,Qt::SmoothTransformation));open->setEnabled(true);}
   }else if(!has_last_snapshot || last_exists){
-   begin->setEnabled(true);end->setEnabled(false);shoot->setEnabled(true);sources->setEnabled(true);
+   begin->setEnabled(true);end->setEnabled(false);sources->setEnabled(true);
   }
   has_last_snapshot = true;
   last_exists = s.exists;
  }
 public:
  explicit RankDock(QWidget* parent=nullptr):QWidget(parent){
-  setObjectName("mkRankDock");setWindowTitle("即時集計 (v1.3.2)");setMinimumWidth(280);
-  auto layout=new QVBoxLayout(this);layout->setContentsMargins(12,12,12,12);layout->setSpacing(10);
-   auto hint=new QLabel("ITF. のコース・順位をITF.botへ自動送信",this);hint->setWordWrap(true);layout->addWidget(hint);
+  setObjectName("mkRankDock");setWindowTitle("即時集計 (v1.3.2)");setMinimumWidth(240);
+  auto layout=new QVBoxLayout(this);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
   auto source_row=new QHBoxLayout;sources=new QComboBox(this);sources->setObjectName("sourceSelect");sources->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);sources->setMinimumContentsLength(15);source_row->addWidget(sources,1);
   auto reload=new QPushButton("更新",this);reload->setObjectName("sourceReload");source_row->addWidget(reload);layout->addLayout(source_row);
   auto uid_row=new QHBoxLayout;uid_row->addWidget(new QLabel("自分ID:",this));
   user_id_edit=new QLineEdit(this);user_id_edit->setObjectName("discordUserId");user_id_edit->setPlaceholderText("Discordユーザー名 (例: uk.i) または数字ID");user_id_edit->setToolTip("個人成績ダッシュボードに交流戦の自分順位を記録するためのDiscordユーザー名（例: uk.i）または数字ID");uid_row->addWidget(user_id_edit,1);layout->addLayout(uid_row);
-  auto buttons=new QHBoxLayout;begin=new QPushButton("開始",this);end=new QPushButton("終了",this);begin->setObjectName("startButton");end->setObjectName("stopButton");begin->setMinimumHeight(38);end->setMinimumHeight(38);buttons->addWidget(begin);buttons->addWidget(end);layout->addLayout(buttons);
-  shoot=new QPushButton("撮影",this);shoot->setObjectName("captureButton");shoot->setMinimumHeight(36);shoot->setToolTip("今の映像を保存・判定してDiscordへ送信します。停止中も使用できます。");layout->addWidget(shoot);
-  state=new QLabel("停止中：映像ソースを選択してください。",this);state->setObjectName("statusLabel");state->setWordWrap(true);state->setMinimumHeight(48);layout->addWidget(state);
+  auto buttons=new QHBoxLayout;begin=new QPushButton("開始",this);end=new QPushButton("終了",this);begin->setObjectName("startButton");end->setObjectName("stopButton");begin->setMinimumHeight(34);end->setMinimumHeight(34);buttons->addWidget(begin);buttons->addWidget(end);layout->addLayout(buttons);
+  state=new QLabel("停止中：映像ソースを選択してください。",this);state->setObjectName("statusLabel");state->setWordWrap(true);layout->addWidget(state);
   course=new QLabel("コース：—",this);course->setObjectName("courseLabel");auto cfont=course->font();cfont.setPointSize(11);cfont.setBold(true);course->setFont(cfont);layout->addWidget(course);
-  auto caption=new QLabel("検出した順位（自動でクリップボードにもコピー）",this);layout->addWidget(caption);
-  rank=new QLabel("—",this);rank->setObjectName("rankLabel");auto font=rank->font();font.setPointSize(24);font.setBold(true);rank->setFont(font);rank->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(rank);
+  rank=new QLabel("—",this);rank->setObjectName("rankLabel");auto font=rank->font();font.setPointSize(22);font.setBold(true);rank->setFont(font);rank->setTextInteractionFlags(Qt::TextSelectableByMouse);rank->setToolTip("検出した順位（自動クリップボードコピー）");layout->addWidget(rank);
   count=new QLabel("送信数：0",this);layout->addWidget(count);
-  preview=new QLabel("撮影した画像がここに表示されます",this);preview->setAlignment(Qt::AlignCenter);preview->setMinimumHeight(100);preview->setWordWrap(true);layout->addWidget(preview);
-  open=new QPushButton("保存画像を開く",this);open->setEnabled(false);layout->addWidget(open);
-  auto foot=new QLabel("6人そろわない場合は「6人見つかりません」と通知します。同じリザルトは1回だけ送信します。",this);foot->setWordWrap(true);layout->addWidget(foot);
-  auto config_row=new QHBoxLayout;credential=new QLabel(this);config_row->addWidget(credential,1);auto settings=new QPushButton("チャンネル設定",this);config_row->addWidget(settings);layout->addLayout(config_row);layout->addStretch();
-  auto update_cred = [this]{
-   try{
-    auto c=mk::load_webhook_utf8();
-    std::string ep, cid, k;
-    if(mk::parse_itf_destination(c, ep, cid, k)){
-     credential->setText(QString("連携中 (#%1)").arg(QString::fromStdString(cid)));
-    } else {
-     credential->setText("ITF.bot 連携中");
-    }
-   }catch(...){credential->setText("ITF.bot 連携中");}
-  };
-  update_cred();
+  layout->addStretch();
   connect(sources, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){
    saved_source_uuid = sources->currentData().toString();
    try{store_selection();}catch(...){}
@@ -282,18 +203,6 @@ public:
   connect(reload,&QPushButton::clicked,this,[this]{refresh_sources();});
   connect(begin,&QPushButton::clicked,this,[this]{auto f=prepare();if(f){mk::start(f);obs_source_release(f);refresh();}});
   connect(end,&QPushButton::clicked,this,[this]{stop_current();refresh();});
-  connect(shoot,&QPushButton::clicked,this,[this]{auto f=prepare();if(f){mk::capture(f);obs_source_release(f);refresh();}});
-  connect(open,&QPushButton::clicked,this,[this]{QDesktopServices::openUrl(QUrl::fromLocalFile(last_image));});
-  connect(settings,&QPushButton::clicked,this,[this,update_cred]{
-   DestinationDialog dlg(this);
-   if(dlg.exec()==QDialog::Accepted){
-    auto dest=dlg.get_destination();
-    if(!dest.empty()){
-     try{mk::store_webhook(dest);update_cred();}
-     catch(const std::exception&){credential->setText("入力内容を確認してください");}
-    }
-   }
-  });
   timer=new QTimer(this);connect(timer,&QTimer::timeout,this,[this]{refresh();});timer->start(100);
   load_dock_settings();refresh_sources();refresh();
  }

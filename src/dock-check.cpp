@@ -38,21 +38,20 @@ int main(int argc,char** argv){
   auto source=obs_source_create("mk_ui_fixture",name(nullptr),nullptr,nullptr);obs_set_output_source(0,source);
   auto make=reinterpret_cast<QWidget*(*)()>(GetProcAddress(GetModuleHandleW(L"mk-rank-sender.dll"),"mk_test_dock"));require(make!=nullptr,"Dock factory");
   auto widget=make();widget->resize(360,660);widget->ensurePolished();
-  auto select=widget->findChild<QComboBox*>("sourceSelect");auto start=widget->findChild<QPushButton*>("startButton");auto stop=widget->findChild<QPushButton*>("stopButton");auto capture=widget->findChild<QPushButton*>("captureButton");auto state=widget->findChild<QLabel*>("statusLabel");auto ranks=widget->findChild<QLabel*>("rankLabel");
-  require(select&&start&&stop&&capture&&state&&ranks,"All dock controls present");select->setCurrentIndex(1);
+  auto select=widget->findChild<QComboBox*>("sourceSelect");auto start=widget->findChild<QPushButton*>("startButton");auto stop=widget->findChild<QPushButton*>("stopButton");auto state=widget->findChild<QLabel*>("statusLabel");auto ranks=widget->findChild<QLabel*>("rankLabel");
+  require(select&&start&&stop&&state&&ranks,"All dock controls present");select->setCurrentIndex(1);
   auto pump=[&](const mk::Image& pixels,int milliseconds){auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(milliseconds);while(std::chrono::steady_clock::now()<end){obs_source_frame frame{};frame.data[0]=const_cast<uint8_t*>(pixels.pixels.data());frame.linesize[0]=1920*4;frame.width=1920;frame.height=1080;frame.format=VIDEO_FORMAT_BGRA;frame.timestamp=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());obs_source_output_video(source,&frame);app.processEvents();std::this_thread::sleep_for(std::chrono::milliseconds(20));}};
-  start->click();pump(blank,500);require(!start->isEnabled()&&stop->isEnabled(),"Start control");
-  stop->click();pump(blank,300);require(start->isEnabled()&&!stop->isEnabled(),"Stop control");
-  pump(image,300);capture->click();pump(image,6000);
+  start->click();pump(blank,3500);require(!start->isEnabled()&&stop->isEnabled(),"Start control");
+  pump(image,1500);
   std::cout<<"Dock status: "<<state->text().toStdString()<<'\n';
-  require(ranks->text()=="24561112","Capture classification");
+  require(ranks->text()=="24561112","Auto classification");
   bool accepted=state->text().contains(send?"送信済み":"テスト検出");
   auto capture_dir=std::filesystem::u8path(argv[5])/"mk-rank-sender"/"captures";
   require(std::filesystem::exists(capture_dir)&&!std::filesystem::is_empty(capture_dir),"Captured image saved");
   require(widget->grab().save(QString::fromUtf8(argv[6])),"Dock screenshot");
-  capture->click();pump(image,1000);require(state->text().contains("再送信しません"),"Duplicate manual capture suppressed");
+  stop->click();pump(blank,300);require(start->isEnabled()&&!stop->isEnabled(),"Stop control");
   delete widget;obs_set_output_source(0,nullptr);obs_source_release(source);obs_shutdown();
   require(accepted,"Discord did not confirm delivery; inspect status above before retrying");
-  std::cout<<"PASS: dock controls, start, stop, manual capture while stopped, PNG save, "<<(send?"Discord delivery":"offline delivery")<<", duplicate suppression\n";return 0;
+  std::cout<<"PASS: dock controls, start, auto detection, stop, PNG save, "<<(send?"Discord delivery":"offline delivery")<<'\n';return 0;
  }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
